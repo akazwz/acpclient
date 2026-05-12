@@ -25,6 +25,7 @@
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^0.21.0",
+    "@zed-industries/codex-acp": "^0.14.0",
     "commander": "^14.0.3"
   }
 }

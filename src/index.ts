@@ -2,9 +2,10 @@ import type { Client, RequestPermissionRequest, InitializeRequest, SessionNotifi
 import { ndJsonStream, PROTOCOL_VERSION, ClientSideConnection } from '@agentclientprotocol/sdk'
 import { Command, InvalidArgumentError } from 'commander'
 import { spawn, type ChildProcessByStdio } from 'node:child_process'
-import { resolve } from 'node:path'
+import { dirname, resolve } from 'node:path'
 import readline from 'node:readline/promises'
 import { Readable, Writable } from 'node:stream'
+import { fileURLToPath } from 'node:url'
 
 class MyAcpClient implements Client {
     private didWriteAgentMessage = false
@@ -67,10 +68,33 @@ class MyAcpClient implements Client {
 type AgentProcess = ChildProcessByStdio<Writable, Readable, null>
 
 type ChatOptions = {
-    agent: string
-    agentArg: string[]
+    agentProfile: AgentProfile
+    agentCommand?: string
+    agentArg?: string[]
+    codexConfig?: string[]
     cwd: string
     shutdownTimeoutMs: number
+}
+
+type AgentProfile = "gemini" | "codex" | "custom"
+
+type AgentCommand = {
+    command: string
+    args: string[]
+}
+
+const currentDirname = dirname(fileURLToPath(import.meta.url))
+const projectRoot = resolve(currentDirname, "..")
+
+function parseAgentProfile(value: string): AgentProfile {
+    switch (value) {
+        case "gemini":
+        case "codex":
+        case "custom":
+            return value
+        default:
+            throw new InvalidArgumentError("must be one of: gemini, codex, custom")
+    }
 }
 
 function parsePositiveInteger(value: string): number {
@@ -79,6 +103,41 @@ function parsePositiveInteger(value: string): number {
         throw new InvalidArgumentError("must be a positive integer")
     }
     return parsed
+}
+
+function resolveAgentCommand(options: ChatOptions): AgentCommand {
+    if (options.agentProfile === "custom") {
+        if (!options.agentCommand) {
+            throw new Error("--agent-command is required when --agent-profile custom is used")
+        }
+        if (options.codexConfig) {
+            throw new Error("--codex-config can only be used with --agent-profile codex")
+        }
+        return {
+            command: options.agentCommand,
+            args: options.agentArg ?? [],
+        }
+    }
+
+    if (options.agentCommand || options.agentArg) {
+        throw new Error("--agent-command and --agent-arg can only be used with --agent-profile custom")
+    }
+    if (options.agentProfile !== "codex" && options.codexConfig) {
+        throw new Error("--codex-config can only be used with --agent-profile codex")
+    }
+
+    switch (options.agentProfile) {
+        case "gemini":
+            return {
+                command: "gemini",
+                args: ["--acp"],
+            }
+        case "codex":
+            return {
+                command: resolve(projectRoot, "node_modules/.bin/codex-acp"),
+                args: (options.codexConfig ?? []).flatMap((config) => ["-c", config]),
+            }
+    }
 }
 
 function isReadlineClosedError(error: unknown): boolean {
@@ -106,6 +165,29 @@ function waitForExit(childProcess: AgentProcess): Promise<void> {
     })
 }
 
+function waitForSpawn(childProcess: AgentProcess, command: string): Promise<void> {
+    return new Promise((resolve, reject) => {
+        childProcess.once("spawn", () => resolve())
+        childProcess.once("error", (error) => reject(new Error(`Failed to start ${command}: ${error.message}`)))
+    })
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | undefined> {
+    let timeout: NodeJS.Timeout | undefined
+    const timeoutPromise = new Promise<undefined>((resolve) => {
+        timeout = setTimeout(() => resolve(undefined), timeoutMs)
+        timeout.unref()
+    })
+
+    try {
+        return await Promise.race([promise, timeoutPromise])
+    } finally {
+        if (timeout) {
+            clearTimeout(timeout)
+        }
+    }
+}
+
 async function stopAgent(childProcess: AgentProcess, shutdownTimeoutMs: number): Promise<void> {
     if (childProcess.stdin.writable) {
         childProcess.stdin.end()
@@ -131,10 +213,12 @@ async function stopAgent(childProcess: AgentProcess, shutdownTimeoutMs: number):
 
 async function runChat(options: ChatOptions): Promise<void> {
     const cwd = resolve(options.cwd)
-    const agentProcess = spawn(options.agent, options.agentArg, {
+    const agent = resolveAgentCommand(options)
+    const agentProcess = spawn(agent.command, agent.args, {
         cwd,
         stdio: ["pipe", "pipe", "inherit"]
     })
+    await waitForSpawn(agentProcess, agent.command)
 
     const stream = ndJsonStream(
         Writable.toWeb(agentProcess.stdin),
@@ -205,7 +289,10 @@ async function runChat(options: ChatOptions): Promise<void> {
         rl.close()
 
         if (init.agentCapabilities?.sessionCapabilities?.close) {
-            await connection.closeSession({ sessionId: session.sessionId }).catch(() => undefined)
+            await withTimeout(
+                connection.closeSession({ sessionId: session.sessionId }).catch(() => undefined),
+                options.shutdownTimeoutMs
+            )
         }
 
         await stopAgent(agentProcess, options.shutdownTimeoutMs)
@@ -222,8 +309,10 @@ program
 program
     .command("chat", { isDefault: true })
     .description("Start an interactive ACP chat session")
-    .option("-a, --agent <command>", "agent command to launch", "gemini")
-    .option("--agent-arg <arg...>", "arguments passed to the agent command", ["--acp"])
+    .option("-p, --agent-profile <profile>", "built-in agent profile: gemini, codex, or custom", parseAgentProfile, "gemini")
+    .option("--agent-command <command>", "agent command to launch for the custom profile")
+    .option("--agent-arg <arg...>", "arguments passed to the custom agent command")
+    .option("--codex-config <key=value...>", "configuration overrides passed to codex-acp as -c key=value")
     .option("-C, --cwd <path>", "working directory for the agent session", process.cwd())
     .option("--shutdown-timeout-ms <ms>", "milliseconds to wait before force killing the agent", parsePositiveInteger, 1000)
     .action(async (options: ChatOptions) => {
