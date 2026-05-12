@@ -6,6 +6,7 @@ import { dirname, resolve } from 'node:path'
 import readline from 'node:readline/promises'
 import { Readable, Writable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
+import { z } from 'zod'
 
 class MyAcpClient implements Client {
     private didWriteAgentMessage = false
@@ -168,15 +169,20 @@ type PromptAgentResult = {
     durationMs: number
 }
 
-type OrchestrationDecision = {
-    action: "direct"
-    prompt?: string
-} | {
-    action: "delegate"
-    agent: "gemini"
-    prompt: string
-    followupPrompt?: string
-}
+const orchestrationDecisionSchema = z.discriminatedUnion("action", [
+    z.object({
+        action: z.literal("direct"),
+        prompt: z.string().trim().min(1).optional(),
+    }).strict(),
+    z.object({
+        action: z.literal("delegate"),
+        agent: z.literal("gemini"),
+        prompt: z.string().trim().min(1),
+        followupPrompt: z.string().trim().min(1).optional(),
+    }).strict(),
+])
+
+type OrchestrationDecision = z.infer<typeof orchestrationDecisionSchema>
 
 const currentDirname = dirname(fileURLToPath(import.meta.url))
 const projectRoot = resolve(currentDirname, "..")
@@ -528,6 +534,19 @@ User task:
 ${userTask}`
 }
 
+function buildOrchestrationRepairPrompt(previousResponse: string): string {
+    return `Your previous routing response was not valid JSON for the required schema.
+
+Return only one JSON object matching exactly one of these shapes:
+{"action":"direct","prompt":"optional prompt for Codex to execute"}
+{"action":"delegate","agent":"gemini","prompt":"frontend/UI task for Gemini","followupPrompt":"optional instruction for Codex after Gemini returns"}
+
+No markdown. No prose. No code fences.
+
+Previous invalid response:
+${previousResponse}`
+}
+
 function parseOrchestrationDecision(text: string): OrchestrationDecision | null {
     const jsonText = extractJsonObject(text)
     if (!jsonText) {
@@ -541,37 +560,8 @@ function parseOrchestrationDecision(text: string): OrchestrationDecision | null 
         return null
     }
 
-    if (!parsed || typeof parsed !== "object") {
-        return null
-    }
-
-    const record = parsed as Record<string, unknown>
-    if (record.action === "direct") {
-        const decision: OrchestrationDecision = { action: "direct" }
-        if (typeof record.prompt === "string" && record.prompt.trim()) {
-            decision.prompt = record.prompt
-        }
-        return decision
-    }
-
-    if (
-        record.action === "delegate" &&
-        record.agent === "gemini" &&
-        typeof record.prompt === "string" &&
-        record.prompt.trim()
-    ) {
-        const decision: OrchestrationDecision = {
-            action: "delegate",
-            agent: "gemini",
-            prompt: record.prompt,
-        }
-        if (typeof record.followupPrompt === "string" && record.followupPrompt.trim()) {
-            decision.followupPrompt = record.followupPrompt
-        }
-        return decision
-    }
-
-    return null
+    const result = orchestrationDecisionSchema.safeParse(parsed)
+    return result.success ? result.data : null
 }
 
 function extractJsonObject(text: string): string | null {
@@ -582,6 +572,17 @@ function extractJsonObject(text: string): string | null {
     }
 
     return text.slice(start, end + 1)
+}
+
+async function getOrchestrationDecision(mainSession: AgentSession, userTask: string): Promise<OrchestrationDecision | null> {
+    const planning = await promptAgent(mainSession, buildOrchestrationPrompt(userTask), { display: false })
+    const decision = parseOrchestrationDecision(planning.text)
+    if (decision) {
+        return decision
+    }
+
+    const repaired = await promptAgent(mainSession, buildOrchestrationRepairPrompt(planning.text), { display: false })
+    return parseOrchestrationDecision(repaired.text)
 }
 
 async function runMulti(options: MultiOptions): Promise<void> {
@@ -674,8 +675,7 @@ async function runOrchestrate(options: OrchestrateOptions): Promise<void> {
                 continue
             }
 
-            const planning = await promptAgent(mainSession, buildOrchestrationPrompt(text), { display: false })
-            const decision = parseOrchestrationDecision(planning.text)
+            const decision = await getOrchestrationDecision(mainSession, text)
 
             if (!decision || decision.action === "direct") {
                 if (!decision) {
