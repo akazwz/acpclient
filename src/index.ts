@@ -33,6 +33,17 @@ class MyAcpClient implements Client {
                 }
                 break
             }
+            case "tool_call": {
+                const status = update.status ? ` ${update.status}` : ""
+                const kind = update.kind ? ` ${update.kind}` : ""
+                process.stdout.write(`\n[tool${kind}${status}] ${update.title}\n`)
+                break
+            }
+            case "tool_call_update": {
+                const status = update.status ? ` ${update.status}` : ""
+                process.stdout.write(`\n[tool${status}] ${update.toolCallId}\n`)
+                break
+            }
         }
     }
     async requestPermission(params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
