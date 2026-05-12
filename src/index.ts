@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url'
 
 class MyAcpClient implements Client {
     private didWriteAgentMessage = false
+    private toolCalls = new Map<string, ToolCallDisplay>()
 
     consumeDidWriteAgentMessage(): boolean {
         const didWriteAgentMessage = this.didWriteAgentMessage
@@ -35,14 +36,28 @@ class MyAcpClient implements Client {
                 break
             }
             case "tool_call": {
-                const status = update.status ? ` ${update.status}` : ""
-                const kind = update.kind ? ` ${update.kind}` : ""
-                process.stdout.write(`\n[tool${kind}${status}] ${update.title}\n`)
+                const toolCall = {
+                    title: update.title,
+                    kind: update.kind,
+                    locations: update.locations?.map((location) => location.path) ?? [],
+                }
+                this.toolCalls.set(update.toolCallId, toolCall)
+                process.stdout.write(formatToolCall({
+                    title: toolCall.title,
+                    kind: toolCall.kind,
+                    status: update.status,
+                    locations: toolCall.locations,
+                }))
                 break
             }
             case "tool_call_update": {
-                const status = update.status ? ` ${update.status}` : ""
-                process.stdout.write(`\n[tool${status}] ${update.toolCallId}\n`)
+                const toolCall = this.toolCalls.get(update.toolCallId)
+                process.stdout.write(formatToolCall({
+                    title: toolCall?.title ?? update.toolCallId,
+                    kind: toolCall?.kind,
+                    status: update.status,
+                    locations: toolCall?.locations ?? [],
+                }))
                 break
             }
         }
@@ -66,6 +81,12 @@ class MyAcpClient implements Client {
 }
 
 type AgentProcess = ChildProcessByStdio<Writable, Readable, null>
+
+type ToolCallDisplay = {
+    title: string
+    kind: string | null | undefined
+    locations: string[]
+}
 
 type ChatOptions = {
     agentProfile: AgentProfile
@@ -103,6 +124,53 @@ function parsePositiveInteger(value: string): number {
         throw new InvalidArgumentError("must be a positive integer")
     }
     return parsed
+}
+
+function formatDuration(durationMs: number): string {
+    if (durationMs < 1000) {
+        return `${durationMs}ms`
+    }
+
+    return `${(durationMs / 1000).toFixed(1)}s`
+}
+
+function formatToolCall(toolCall: {
+    title: string
+    kind: string | null | undefined
+    status: string | null | undefined
+    locations: string[]
+}): string {
+    const status = toolCall.status ?? "pending"
+    const marker = formatToolStatusMarker(status)
+    const kind = toolCall.kind ? ` ${toolCall.kind}` : ""
+    const locationSummary = formatToolLocations(toolCall.locations)
+    const suffix = locationSummary ? `\n   ${locationSummary}` : ""
+    return `\n${marker} tool${kind} ${status}: ${toolCall.title}${suffix}\n`
+}
+
+function formatToolStatusMarker(status: string): string {
+    switch (status) {
+        case "completed":
+            return "OK"
+        case "failed":
+            return "!!"
+        case "in_progress":
+            return ".."
+        case "pending":
+            return "->"
+        default:
+            return "--"
+    }
+}
+
+function formatToolLocations(locations: string[]): string {
+    if (locations.length === 0) {
+        return ""
+    }
+
+    const visibleLocations = locations.slice(0, 3)
+    const suffix = locations.length > visibleLocations.length ? ` (+${locations.length - visibleLocations.length} more)` : ""
+    return `paths: ${visibleLocations.join(", ")}${suffix}`
 }
 
 function resolveAgentCommand(options: ChatOptions): AgentCommand {
@@ -277,13 +345,16 @@ async function runChat(options: ChatOptions): Promise<void> {
                     }
                 ]
             }
+            const start = performance.now()
             const promptResponse: PromptResponse = await connection.prompt(promptParams)
+            const durationMs = Math.round(performance.now() - start)
             if (client.consumeDidWriteAgentMessage()) {
                 process.stdout.write("\n")
             }
             if (promptResponse.stopReason !== "end_turn") {
                 console.log(`[stopped: ${promptResponse.stopReason}]`)
             }
+            console.log(`[duration: ${formatDuration(durationMs)}]`)
         }
     } finally {
         rl.close()
