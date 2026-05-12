@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>acpclient - ACP 客户端 CLI</title>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; line-height: 1.6; color: #333; max-width: 800px; margin: 0 auto; padding: 20px; }
+        header { border-bottom: 2px solid #eee; padding-bottom: 20px; margin-bottom: 20px; }
+        h1 { color: #2c3e50; }
+        code { background: #f4f4f4; padding: 2px 5px; border-radius: 4px; }
+        pre { background: #f4f4f4; padding: 15px; border-radius: 5px; overflow-x: auto; }
+        .feature-list { list-style-type: none; padding: 0; }
+        .feature-list li { margin-bottom: 10px; padding-left: 20px; position: relative; }
+        .feature-list li::before { content: "✓"; position: absolute; left: 0; color: #27ae60; font-weight: bold; }
+    </style>
+</head>
+<body>
+    <header>
+        <h1>acpclient</h1>
+        <p>一个用于 Agent Client Protocol (ACP) 的命令行工具。</p>
+    </header>
+
+    <main>
+        <h2>项目简介</h2>
+        <p><code>acpclient</code> 是一个基于 Node.js 和 TypeScript 的终端工具，用于连接遵循 Agent Client Protocol 的智能代理（如 Gemini、Codex 或自定义代理）。它支持交互式会话、多代理路由以及简单的任务编排流程。</p>
+
+        <h2>核心功能</h2>
+        <ul class="feature-list">
+            <li><strong>多种代理支持</strong>：无缝连接 Gemini、Codex 或自定义代理。</li>
+            <li><strong>交互式聊天</strong>：通过默认 <code>chat</code> 命令启动终端聊天会话，支持实时流式输出。</li>
+            <li><strong>多代理路由</strong>：通过 <code>multi</code> 命令同时运行 Gemini 和 Codex，并使用 <code>/gemini</code>、<code>/codex</code> 或 <code>/both</code> 路由提示词。</li>
+            <li><strong>任务编排</strong>：通过 <code>orchestrate</code> 命令让 Codex 先判断任务类型，再按规则将前端或视觉类任务委派给 Gemini。</li>
+        </ul>
+
+        <h2>快速上手</h2>
+        <p>安装依赖后，你可以通过以下方式运行：</p>
+        <pre># 安装依赖
+pnpm install
+
+# 启动默认聊天会话
+pnpm dev
+
+# 启动 Gemini/Codex 多代理路由
+node src/index.ts multi
+
+# 启动 Codex 主控 + Gemini 子代理编排模式
+node src/index.ts orchestrate</pre>
+    </main>
+</body>
+</html>

@@ -9,12 +9,31 @@ import { fileURLToPath } from 'node:url'
 
 class MyAcpClient implements Client {
     private didWriteAgentMessage = false
+    private displayAgentOutput = true
+    private messageChunks: string[] = []
     private toolCalls = new Map<string, ToolCallDisplay>()
+    private readonly label: string | undefined
+
+    constructor(label?: string) {
+        this.label = label
+    }
 
     consumeDidWriteAgentMessage(): boolean {
         const didWriteAgentMessage = this.didWriteAgentMessage
         this.didWriteAgentMessage = false
         return didWriteAgentMessage
+    }
+
+    beginPrompt(displayAgentOutput: boolean): void {
+        this.displayAgentOutput = displayAgentOutput
+        this.didWriteAgentMessage = false
+        this.messageChunks = []
+    }
+
+    consumeMessageText(): string {
+        const text = this.messageChunks.join("")
+        this.messageChunks = []
+        return text
     }
 
     async sessionUpdate(params: SessionNotification): Promise<void> {
@@ -23,13 +42,19 @@ class MyAcpClient implements Client {
             case "agent_message_chunk": {
                 switch (update.content.type) {
                     case "text": {
-                        this.didWriteAgentMessage = true
-                        process.stdout.write(update.content.text)
+                        this.messageChunks.push(update.content.text)
+                        if (this.displayAgentOutput) {
+                            this.didWriteAgentMessage = true
+                            process.stdout.write(update.content.text)
+                        }
                         break
                     }
                     default: {
-                        this.didWriteAgentMessage = true
-                        process.stdout.write(`\n[${update.content.type}]\n`)
+                        this.messageChunks.push(`[${update.content.type}]`)
+                        if (this.displayAgentOutput) {
+                            this.didWriteAgentMessage = true
+                            process.stdout.write(`\n[${update.content.type}]\n`)
+                        }
                         break
                     }
                 }
@@ -42,22 +67,26 @@ class MyAcpClient implements Client {
                     locations: update.locations?.map((location) => location.path) ?? [],
                 }
                 this.toolCalls.set(update.toolCallId, toolCall)
-                process.stdout.write(formatToolCall({
-                    title: toolCall.title,
-                    kind: toolCall.kind,
-                    status: update.status,
-                    locations: toolCall.locations,
-                }))
+                if (this.displayAgentOutput) {
+                    process.stdout.write(formatToolCall({
+                        title: toolCall.title,
+                        kind: toolCall.kind,
+                        status: update.status,
+                        locations: toolCall.locations,
+                    }))
+                }
                 break
             }
             case "tool_call_update": {
                 const toolCall = this.toolCalls.get(update.toolCallId)
-                process.stdout.write(formatToolCall({
-                    title: toolCall?.title ?? update.toolCallId,
-                    kind: toolCall?.kind,
-                    status: update.status,
-                    locations: toolCall?.locations ?? [],
-                }))
+                if (this.displayAgentOutput) {
+                    process.stdout.write(formatToolCall({
+                        title: toolCall?.title ?? update.toolCallId,
+                        kind: toolCall?.kind,
+                        status: update.status,
+                        locations: toolCall?.locations ?? [],
+                    }))
+                }
                 break
             }
         }
@@ -97,11 +126,56 @@ type ChatOptions = {
     shutdownTimeoutMs: number
 }
 
+type MultiOptions = {
+    cwd: string
+    codexConfig?: string[]
+    shutdownTimeoutMs: number
+}
+
+type OrchestrateOptions = {
+    cwd: string
+    codexConfig?: string[]
+    shutdownTimeoutMs: number
+}
+
 type AgentProfile = "gemini" | "codex" | "custom"
+
+type BuiltInAgentProfile = Exclude<AgentProfile, "custom">
 
 type AgentCommand = {
     command: string
     args: string[]
+}
+
+type AgentSession = {
+    profile: AgentProfile
+    process: AgentProcess
+    client: MyAcpClient
+    connection: ClientSideConnection
+    init: InitializeResponse
+    session: NewSessionResponse
+}
+
+type RouteTarget = BuiltInAgentProfile | "both"
+
+type PromptAgentOptions = {
+    display: boolean
+}
+
+type PromptAgentResult = {
+    text: string
+    stopReason: PromptResponse["stopReason"]
+    durationMs: number
+}
+
+type OrchestrationDecision = {
+    action: "direct"
+    prompt?: string
+} | {
+    action: "delegate"
+    agent: "gemini"
+    prompt: string
+    followupPrompt?: string
 }
 
 const currentDirname = dirname(fileURLToPath(import.meta.url))
@@ -146,6 +220,10 @@ function formatToolCall(toolCall: {
     const locationSummary = formatToolLocations(toolCall.locations)
     const suffix = locationSummary ? `\n   ${locationSummary}` : ""
     return `\n${marker} tool${kind} ${status}: ${toolCall.title}${suffix}\n`
+}
+
+function formatAgentLabel(profile: AgentProfile): string {
+    return profile
 }
 
 function formatToolStatusMarker(status: string): string {
@@ -265,25 +343,41 @@ async function stopAgent(childProcess: AgentProcess, shutdownTimeoutMs: number):
         return
     }
 
-    childProcess.kill("SIGTERM")
+    killAgentProcess(childProcess, "SIGTERM")
 
     const timeout = new Promise<void>((resolve) => {
         setTimeout(() => {
             if (childProcess.exitCode === null && childProcess.signalCode === null) {
-                childProcess.kill("SIGKILL")
+                killAgentProcess(childProcess, "SIGKILL")
             }
             resolve()
         }, shutdownTimeoutMs).unref()
     })
 
     await Promise.race([waitForExit(childProcess), timeout])
+    childProcess.stdin.destroy()
+    childProcess.stdout.destroy()
 }
 
-async function runChat(options: ChatOptions): Promise<void> {
+function killAgentProcess(childProcess: AgentProcess, signal: NodeJS.Signals): void {
+    if (process.platform === "win32" || childProcess.pid === undefined) {
+        childProcess.kill(signal)
+        return
+    }
+
+    try {
+        process.kill(-childProcess.pid, signal)
+    } catch {
+        childProcess.kill(signal)
+    }
+}
+
+async function createAgentSession(options: ChatOptions, label?: string): Promise<AgentSession> {
     const cwd = resolve(options.cwd)
     const agent = resolveAgentCommand(options)
     const agentProcess = spawn(agent.command, agent.args, {
         cwd,
+        detached: process.platform !== "win32",
         stdio: ["pipe", "pipe", "inherit"]
     })
     await waitForSpawn(agentProcess, agent.command)
@@ -293,7 +387,7 @@ async function runChat(options: ChatOptions): Promise<void> {
         Readable.toWeb(agentProcess.stdout) as unknown as ReadableStream<Uint8Array>
     )
 
-    const client = new MyAcpClient()
+    const client = new MyAcpClient(label)
     const connection = new ClientSideConnection(() => client, stream)
 
     const initParams: InitializeRequest = {
@@ -308,7 +402,7 @@ async function runChat(options: ChatOptions): Promise<void> {
 
     const init: InitializeResponse = await connection.initialize(initParams);
 
-    console.log("agent init", init.agentInfo ? init.agentInfo : null)
+    console.log(`${label ? `${label} ` : ""}agent init`, init.agentInfo ? init.agentInfo : null)
 
     const sessionParams: NewSessionRequest = {
         cwd,
@@ -317,7 +411,63 @@ async function runChat(options: ChatOptions): Promise<void> {
 
     const session: NewSessionResponse = await connection.newSession(sessionParams)
 
-    console.log("new session", session.sessionId)
+    console.log(`${label ? `${label} ` : ""}new session`, session.sessionId)
+
+    return {
+        profile: options.agentProfile,
+        process: agentProcess,
+        client,
+        connection,
+        init,
+        session,
+    }
+}
+
+async function closeAgentSession(agentSession: AgentSession, shutdownTimeoutMs: number): Promise<void> {
+    if (agentSession.init.agentCapabilities?.sessionCapabilities?.close) {
+        await withTimeout(
+            agentSession.connection.closeSession({ sessionId: agentSession.session.sessionId }).catch(() => undefined),
+            shutdownTimeoutMs
+        )
+    }
+
+    await stopAgent(agentSession.process, shutdownTimeoutMs)
+}
+
+async function promptAgent(agentSession: AgentSession, text: string, options: PromptAgentOptions = { display: true }): Promise<PromptAgentResult> {
+    const promptParams: PromptRequest = {
+        sessionId: agentSession.session.sessionId,
+        prompt: [
+            {
+                type: "text",
+                text: text,
+            }
+        ]
+    }
+    agentSession.client.beginPrompt(options.display)
+    const start = performance.now()
+    const promptResponse: PromptResponse = await agentSession.connection.prompt(promptParams)
+    const durationMs = Math.round(performance.now() - start)
+    const responseText = agentSession.client.consumeMessageText()
+    if (options.display && agentSession.client.consumeDidWriteAgentMessage()) {
+        process.stdout.write("\n")
+    }
+    if (options.display && promptResponse.stopReason !== "end_turn") {
+        console.log(`[stopped: ${promptResponse.stopReason}]`)
+    }
+    if (options.display) {
+        console.log(`[duration: ${formatDuration(durationMs)}]`)
+    }
+
+    return {
+        text: responseText,
+        stopReason: promptResponse.stopReason,
+        durationMs,
+    }
+}
+
+async function runChat(options: ChatOptions): Promise<void> {
+    const agentSession = await createAgentSession(options)
 
     const rl = readline.createInterface({
         input: process.stdin,
@@ -336,37 +486,233 @@ async function runChat(options: ChatOptions): Promise<void> {
             if (!text.trim()) {
                 continue
             }
-            const promptParams: PromptRequest = {
-                sessionId: session.sessionId,
-                prompt: [
-                    {
-                        type: "text",
-                        text: text,
-                    }
-                ]
-            }
-            const start = performance.now()
-            const promptResponse: PromptResponse = await connection.prompt(promptParams)
-            const durationMs = Math.round(performance.now() - start)
-            if (client.consumeDidWriteAgentMessage()) {
-                process.stdout.write("\n")
-            }
-            if (promptResponse.stopReason !== "end_turn") {
-                console.log(`[stopped: ${promptResponse.stopReason}]`)
-            }
-            console.log(`[duration: ${formatDuration(durationMs)}]`)
+            await promptAgent(agentSession, text)
         }
     } finally {
         rl.close()
+        await closeAgentSession(agentSession, options.shutdownTimeoutMs)
+    }
+}
 
-        if (init.agentCapabilities?.sessionCapabilities?.close) {
-            await withTimeout(
-                connection.closeSession({ sessionId: session.sessionId }).catch(() => undefined),
-                options.shutdownTimeoutMs
-            )
+function parseRoute(text: string): { target: RouteTarget, prompt: string } | null {
+    const trimmed = text.trim()
+    if (!trimmed.startsWith("/")) {
+        return null
+    }
+
+    const [command, ...rest] = trimmed.slice(1).split(/\s+/)
+    const prompt = rest.join(" ").trim()
+    switch (command) {
+        case "gemini":
+        case "codex":
+        case "both":
+            return { target: command, prompt }
+        default:
+            return null
+    }
+}
+
+function buildOrchestrationPrompt(userTask: string): string {
+    return `You are the main Codex orchestrator for this CLI.
+
+Decide whether to handle the user's request directly or delegate one frontend/UI/design implementation task to Gemini.
+
+Rules:
+- Return JSON only. No markdown, no prose, no code fences.
+- Use {"action":"delegate","agent":"gemini","prompt":"...","followupPrompt":"..."} when the task is primarily frontend, UI, visual design, layout, styling, animation, or user-facing screen work.
+- Use {"action":"direct","prompt":"..."} for backend, APIs, databases, CLIs, tests, refactors, type errors, build tooling, and general code correctness work.
+- The delegate prompt must be self-contained and tell Gemini exactly what to implement or analyze.
+- The followupPrompt tells Codex how to continue after Gemini returns.
+
+User task:
+${userTask}`
+}
+
+function parseOrchestrationDecision(text: string): OrchestrationDecision | null {
+    const jsonText = extractJsonObject(text)
+    if (!jsonText) {
+        return null
+    }
+
+    let parsed: unknown
+    try {
+        parsed = JSON.parse(jsonText)
+    } catch {
+        return null
+    }
+
+    if (!parsed || typeof parsed !== "object") {
+        return null
+    }
+
+    const record = parsed as Record<string, unknown>
+    if (record.action === "direct") {
+        const decision: OrchestrationDecision = { action: "direct" }
+        if (typeof record.prompt === "string" && record.prompt.trim()) {
+            decision.prompt = record.prompt
+        }
+        return decision
+    }
+
+    if (
+        record.action === "delegate" &&
+        record.agent === "gemini" &&
+        typeof record.prompt === "string" &&
+        record.prompt.trim()
+    ) {
+        const decision: OrchestrationDecision = {
+            action: "delegate",
+            agent: "gemini",
+            prompt: record.prompt,
+        }
+        if (typeof record.followupPrompt === "string" && record.followupPrompt.trim()) {
+            decision.followupPrompt = record.followupPrompt
+        }
+        return decision
+    }
+
+    return null
+}
+
+function extractJsonObject(text: string): string | null {
+    const start = text.indexOf("{")
+    const end = text.lastIndexOf("}")
+    if (start === -1 || end === -1 || end <= start) {
+        return null
+    }
+
+    return text.slice(start, end + 1)
+}
+
+async function runMulti(options: MultiOptions): Promise<void> {
+    const cwd = resolve(options.cwd)
+    const sessions = new Map<BuiltInAgentProfile, AgentSession>()
+
+    try {
+        for (const profile of ["gemini", "codex"] satisfies BuiltInAgentProfile[]) {
+            const sessionOptions: ChatOptions = {
+                agentProfile: profile,
+                cwd,
+                shutdownTimeoutMs: options.shutdownTimeoutMs,
+            }
+            if (profile === "codex" && options.codexConfig) {
+                sessionOptions.codexConfig = options.codexConfig
+            }
+            sessions.set(profile, await createAgentSession(sessionOptions, `[${formatAgentLabel(profile)}]`))
         }
 
-        await stopAgent(agentProcess, options.shutdownTimeoutMs)
+        const rl = readline.createInterface({
+            input: process.stdin,
+            output: process.stdout
+        })
+
+        try {
+            while (true) {
+                const text = await question(rl, "> ")
+                if (text === null) {
+                    break
+                }
+                if (text.trim() === "/exit" || text.trim() === "/quit") {
+                    break
+                }
+                if (!text.trim()) {
+                    continue
+                }
+
+                const route = parseRoute(text)
+                if (!route || !route.prompt) {
+                    console.log("Use /gemini <prompt>, /codex <prompt>, /both <prompt>, or /exit")
+                    continue
+                }
+
+                const targets = route.target === "both" ? ["gemini", "codex"] satisfies BuiltInAgentProfile[] : [route.target]
+                for (const target of targets) {
+                    const session = sessions.get(target)
+                    if (!session) {
+                        console.log(`[${target}] unavailable`)
+                        continue
+                    }
+                    console.log(`[${target}]`)
+                    await promptAgent(session, route.prompt)
+                }
+            }
+        } finally {
+            rl.close()
+        }
+    } finally {
+        await Promise.allSettled([...sessions.values()].map((session) => closeAgentSession(session, options.shutdownTimeoutMs)))
+    }
+}
+
+async function runOrchestrate(options: OrchestrateOptions): Promise<void> {
+    const cwd = resolve(options.cwd)
+    const mainSessionOptions: ChatOptions = {
+        agentProfile: "codex",
+        cwd,
+        shutdownTimeoutMs: options.shutdownTimeoutMs,
+    }
+    if (options.codexConfig) {
+        mainSessionOptions.codexConfig = options.codexConfig
+    }
+
+    const mainSession = await createAgentSession(mainSessionOptions, "[main:codex]")
+    const rl = readline.createInterface({
+        input: process.stdin,
+        output: process.stdout
+    })
+
+    try {
+        while (true) {
+            const text = await question(rl, "> ")
+            if (text === null) {
+                break
+            }
+            if (text.trim() === "/exit" || text.trim() === "/quit") {
+                break
+            }
+            if (!text.trim()) {
+                continue
+            }
+
+            const planning = await promptAgent(mainSession, buildOrchestrationPrompt(text), { display: false })
+            const decision = parseOrchestrationDecision(planning.text)
+
+            if (!decision || decision.action === "direct") {
+                if (!decision) {
+                    console.log("[main:codex] routing fallback: direct")
+                } else {
+                    console.log("[main:codex] route: direct")
+                }
+                await promptAgent(mainSession, decision?.prompt ?? text)
+                continue
+            }
+
+            console.log("[main:codex] route: delegate -> gemini")
+            const geminiSession = await createAgentSession({
+                agentProfile: "gemini",
+                cwd,
+                shutdownTimeoutMs: options.shutdownTimeoutMs,
+            }, "[sub:gemini]")
+
+            let geminiResult: PromptAgentResult
+            try {
+                geminiResult = await promptAgent(geminiSession, decision.prompt)
+            } finally {
+                await closeAgentSession(geminiSession, options.shutdownTimeoutMs)
+            }
+
+            const followupPrompt = decision.followupPrompt ?? "Review the Gemini subagent result, integrate the relevant outcome, and continue or summarize the work."
+            await promptAgent(mainSession, `${followupPrompt}
+
+Original user task:
+${text}
+
+Gemini subagent result:
+${geminiResult.text}`)
+        }
+    } finally {
+        rl.close()
+        await closeAgentSession(mainSession, options.shutdownTimeoutMs)
     }
 }
 
@@ -389,6 +735,44 @@ program
     .action(async (options: ChatOptions) => {
         try {
             await runChat(options)
+        } catch (error) {
+            if (error instanceof Error) {
+                console.error(error.message)
+            } else {
+                console.error(error)
+            }
+            process.exitCode = 1
+        }
+    })
+
+program
+    .command("multi")
+    .description("Start Gemini and Codex ACP sessions and route prompts with slash commands")
+    .option("--codex-config <key=value...>", "configuration overrides passed to codex-acp as -c key=value")
+    .option("-C, --cwd <path>", "working directory for the agent sessions", process.cwd())
+    .option("--shutdown-timeout-ms <ms>", "milliseconds to wait before force killing an agent", parsePositiveInteger, 1000)
+    .action(async (options: MultiOptions) => {
+        try {
+            await runMulti(options)
+        } catch (error) {
+            if (error instanceof Error) {
+                console.error(error.message)
+            } else {
+                console.error(error)
+            }
+            process.exitCode = 1
+        }
+    })
+
+program
+    .command("orchestrate")
+    .description("Start Codex as the main agent and spawn Gemini subagents on demand")
+    .option("--codex-config <key=value...>", "configuration overrides passed to the main codex-acp as -c key=value")
+    .option("-C, --cwd <path>", "working directory for the agent sessions", process.cwd())
+    .option("--shutdown-timeout-ms <ms>", "milliseconds to wait before force killing an agent", parsePositiveInteger, 1000)
+    .action(async (options: OrchestrateOptions) => {
+        try {
+            await runOrchestrate(options)
         } catch (error) {
             if (error instanceof Error) {
                 console.error(error.message)
