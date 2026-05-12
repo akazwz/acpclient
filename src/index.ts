@@ -42,7 +42,38 @@ const agentProcess = spawn("gemini", ["--acp"], {
     stdio: ["pipe", "pipe", "inherit"]
 })
 
-agentProcess
+function waitForExit(childProcess: typeof agentProcess): Promise<void> {
+    if (childProcess.exitCode !== null || childProcess.signalCode !== null) {
+        return Promise.resolve()
+    }
+
+    return new Promise((resolve) => {
+        childProcess.once("exit", () => resolve())
+    })
+}
+
+async function stopAgent(childProcess: typeof agentProcess): Promise<void> {
+    if (childProcess.stdin.writable) {
+        childProcess.stdin.end()
+    }
+
+    if (childProcess.exitCode !== null || childProcess.signalCode !== null) {
+        return
+    }
+
+    childProcess.kill("SIGTERM")
+
+    const timeout = new Promise<void>((resolve) => {
+        setTimeout(() => {
+            if (childProcess.exitCode === null && childProcess.signalCode === null) {
+                childProcess.kill("SIGKILL")
+            }
+            resolve()
+        }, 1000).unref()
+    })
+
+    await Promise.race([waitForExit(childProcess), timeout])
+}
 
 const stream = ndJsonStream(
     Writable.toWeb(agentProcess.stdin),
@@ -99,8 +130,13 @@ try {
         }
         await connection.prompt(promptParams)
     }
-
 } finally {
-    agentProcess.kill()
-}
+    rl.close()
 
+    if (init.agentCapabilities?.sessionCapabilities?.close) {
+        await connection.closeSession({ sessionId: session.sessionId }).catch(() => undefined)
+    }
+
+    await stopAgent(agentProcess)
+    process.exit(0)
+}
